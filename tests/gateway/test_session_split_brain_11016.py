@@ -354,6 +354,71 @@ class TestRunnerSessionGenerationGuard:
         assert gen2 > gen1
         assert runner._is_session_run_current(sk, gen2) is True
 
+    def test_stale_generation_does_not_consume_pending_event(self):
+        runner = _make_runner()
+        adapter = _make_adapter()
+        sk = "agent:main:telegram:dm:12345"
+        stale_gen = runner._begin_session_run_generation(sk)
+        pending = _make_event("follow-up that must survive")
+        adapter._pending_messages[sk] = pending
+
+        # /stop or /new has already invalidated the run before its stale
+        # _run_agent drain block executes.
+        runner._invalidate_session_run_generation(sk, reason="stop")
+
+        pending_event, pending_text = runner._resolve_pending_followup_for_run(
+            result={
+                "final_response": "old response",
+                "messages": [],
+                "pending_steer": "late steer must not run",
+            },
+            adapter=adapter,
+            session_key=sk,
+            run_generation=stale_gen,
+        )
+
+        assert pending_event is None
+        assert pending_text is None
+        assert adapter._pending_messages[sk] is pending
+
+    def test_current_generation_still_consumes_pending_event(self):
+        runner = _make_runner()
+        adapter = _make_adapter()
+        sk = "agent:main:telegram:dm:12345"
+        current_gen = runner._begin_session_run_generation(sk)
+        pending = _make_event("current follow-up")
+        adapter._pending_messages[sk] = pending
+
+        pending_event, pending_text = runner._resolve_pending_followup_for_run(
+            result={"final_response": "old response", "messages": []},
+            adapter=adapter,
+            session_key=sk,
+            run_generation=current_gen,
+        )
+
+        assert pending_event is pending
+        assert pending_text == "current follow-up"
+        assert sk not in adapter._pending_messages
+
+    def test_current_generation_control_interrupt_is_not_user_text(self):
+        runner = _make_runner()
+        sk = "agent:main:telegram:dm:12345"
+        current_gen = runner._begin_session_run_generation(sk)
+
+        pending_event, pending_text = runner._resolve_pending_followup_for_run(
+            result={
+                "interrupted": True,
+                "interrupt_message": "Stop requested",
+                "messages": [],
+            },
+            adapter=_make_adapter(),
+            session_key=sk,
+            run_generation=current_gen,
+        )
+
+        assert pending_event is None
+        assert pending_text is None
+
 
 # ===========================================================================
 # Layer 1 (regression): old task's finally must NOT delete a newer guard
@@ -396,4 +461,3 @@ class TestOldTaskCannotClobberNewerGuard:
         # default path) still work.
         adapter._release_session_guard(sk)
         assert sk not in adapter._active_sessions
-
