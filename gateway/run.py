@@ -2506,6 +2506,69 @@ class GatewayRunner:
             queued_events.setdefault(session_key, []).insert(0, next_queued)
         return pending_event
 
+    def _resolve_pending_followup_for_run(
+        self,
+        *,
+        result: Optional[dict],
+        adapter: Any,
+        session_key: str,
+        run_generation: Optional[int],
+    ) -> tuple[Optional["MessageEvent"], Optional[str]]:
+        """Return the pending follow-up for a still-current gateway run.
+
+        Stale runs are discarded by _handle_message_with_agent after
+        _run_agent returns, but they must also avoid consuming adapter
+        pending state while they unwind. Otherwise a late cancelled run can
+        swallow the follow-up that should be handled by the next generation.
+        """
+        if not result or not adapter or not session_key:
+            return None, None
+        if run_generation is not None and not self._is_session_run_current(
+            session_key, run_generation
+        ):
+            logger.info(
+                "Skipping pending follow-up drain for stale run %s - "
+                "generation %d is no longer current",
+                session_key or "?",
+                run_generation,
+            )
+            return None, None
+
+        pending_event = _dequeue_pending_event(adapter, session_key)
+        # /queue overflow: after consuming the adapter's "next-up"
+        # slot, promote the next queued event into it so the recursive
+        # run's drain will see it.  This keeps the slot occupied for
+        # the full FIFO chain, which (a) preserves order, and (b) causes
+        # any mid-chain /queue to correctly route to overflow rather
+        # than jumping the queue.
+        pending_event = self._promote_queued_event(session_key, adapter, pending_event)
+
+        pending = None
+        if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
+            interrupt_message = result.get("interrupt_message")
+            if _is_control_interrupt_message(interrupt_message):
+                logger.info(
+                    "Ignoring control interrupt message for session %s: %s",
+                    session_key or "?",
+                    interrupt_message,
+                )
+            else:
+                pending = interrupt_message
+        elif pending_event:
+            pending = pending_event.text or _build_media_placeholder(pending_event)
+            logger.debug("Processing queued message after agent completion: '%s...'", pending[:40])
+        else:
+            # Leftover /steer: if a steer arrived after the last tool batch
+            # (e.g. during the final API call), the agent couldn't inject it
+            # and returned it in result["pending_steer"]. Deliver it as the
+            # next user turn so it isn't silently dropped.
+            pending_steer = result.get("pending_steer")
+            if pending_steer:
+                pending = pending_steer
+                logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
+
+        return pending_event, pending
+
     def _queue_depth(self, session_key: str, *, adapter: Any = None) -> int:
         """Total pending /queue items for a session — slot + overflow."""
         queued_events = getattr(self, "_queued_events", None) or {}
@@ -17369,38 +17432,12 @@ class GatewayRunner:
             # Use session_key (not source.chat_id) to match adapter's storage keys.
             pending_event = None
             pending = None
-            if result and adapter and session_key:
-                pending_event = _dequeue_pending_event(adapter, session_key)
-                # /queue overflow: after consuming the adapter's "next-up"
-                # slot, promote the next queued event into it so the
-                # recursive run's drain will see it.  This keeps the slot
-                # occupied for the full FIFO chain, which (a) preserves
-                # order, and (b) causes any mid-chain /queue to correctly
-                # route to overflow rather than jumping the queue.
-                pending_event = self._promote_queued_event(session_key, adapter, pending_event)
-                if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
-                    interrupt_message = result.get("interrupt_message")
-                    if _is_control_interrupt_message(interrupt_message):
-                        logger.info(
-                            "Ignoring control interrupt message for session %s: %s",
-                            session_key or "?",
-                            interrupt_message,
-                        )
-                    else:
-                        pending = interrupt_message
-                elif pending_event:
-                    pending = pending_event.text or _build_media_placeholder(pending_event)
-                    logger.debug("Processing queued message after agent completion: '%s...'", pending[:40])
-
-            # Leftover /steer: if a steer arrived after the last tool batch
-            # (e.g. during the final API call), the agent couldn't inject it
-            # and returned it in result["pending_steer"]. Deliver it as the
-            # next user turn so it isn't silently dropped.
-            if result and not pending and not pending_event:
-                _leftover_steer = result.get("pending_steer")
-                if _leftover_steer:
-                    pending = _leftover_steer
-                    logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
+            pending_event, pending = self._resolve_pending_followup_for_run(
+                result=result,
+                adapter=adapter,
+                session_key=session_key,
+                run_generation=run_generation,
+            )
 
             # Safety net: if the pending text is a slash command (e.g. "/stop",
             # "/new"), discard it — commands should never be passed to the agent
