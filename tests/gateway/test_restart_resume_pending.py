@@ -778,6 +778,48 @@ async def test_drain_timeout_marks_resume_pending():
 
 
 @pytest.mark.asyncio
+async def test_drain_timeout_keeps_generation_current_for_interrupt_cleanup():
+    runner, adapter = make_restart_runner()
+    adapter.disconnect = AsyncMock()
+    runner._drain_active_agents = AsyncMock(return_value=({}, True))
+
+    session_key = "agent:main:telegram:dm:A"
+    generation = runner._begin_session_run_generation(session_key)
+    running_agent = MagicMock()
+    release_results = []
+
+    def _interrupt(_reason):
+        release_results.append(
+            runner._release_running_agent_state(
+                session_key,
+                run_generation=generation,
+            )
+        )
+
+    running_agent.interrupt.side_effect = _interrupt
+    runner._running_agents = {session_key: running_agent}
+
+    session_store = MagicMock()
+    session_store.mark_resume_pending = MagicMock(return_value=True)
+    runner.session_store = session_store
+
+    async def _sleep(_delay):
+        runner._running_agents.clear()
+
+    with patch("gateway.status.remove_pid_file"), patch(
+        "gateway.status.write_runtime_status"
+    ), patch(
+        "asyncio.sleep",
+        side_effect=_sleep,
+    ):
+        await runner.stop()
+
+    running_agent.interrupt.assert_called_once()
+    assert release_results == [True]
+    assert runner._is_session_run_current(session_key, generation) is True
+
+
+@pytest.mark.asyncio
 async def test_drain_timeout_uses_restart_reason_when_restarting():
     runner, adapter = make_restart_runner()
     adapter.disconnect = AsyncMock()
