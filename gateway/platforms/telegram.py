@@ -1695,11 +1695,18 @@ class TelegramAdapter(BasePlatformAdapter):
                 formatted, self.MAX_MESSAGE_LENGTH, len_fn=utf16_len,
             )
             if len(chunks) > 1:
-                # truncate_message appends a raw " (1/2)" suffix. Escape the
-                # MarkdownV2-special parentheses so Telegram doesn't reject the
-                # chunk and fall back to plain text.
+                # truncate_message adds raw chunk indicators after
+                # format_message() has already converted the content to
+                # MarkdownV2. Escape those indicators here so Telegram does not
+                # reject the whole chunk and fall back to plain text.  Support
+                # both the legacy suffix style and the Markdown-safe prefix
+                # style emitted by gateway.markdown_chunker.
                 chunks = [
-                    re.sub(r" \((\d+)/(\d+)\)$", r" \\(\1/\2\\)", chunk)
+                    re.sub(
+                        r"^\[(\d+)/(\d+)\](\n\n)",
+                        r"\\[\1/\2\\]\3",
+                        re.sub(r" \((\d+)/(\d+)\)$", r" \\(\1/\2\\)", chunk),
+                    )
                     for chunk in chunks
                 ]
             
@@ -4065,18 +4072,34 @@ class TelegramAdapter(BasePlatformAdapter):
 
         # 1) Protect fenced code blocks (``` ... ```)
         #    Per MarkdownV2 spec, \ and ` inside pre/code must be escaped.
+        #    Closing fences must be standalone lines; a literal line like
+        #    ``` (1/3) inside a code block is content, not the closer.  A
+        #    non-line-aware regex here makes Telegram render later prose as a
+        #    drifting code block.
+        #
+        #    Telegram has one extra quirk beyond the public MarkdownV2 docs:
+        #    escaped literal triple-backticks inside a pre block can still
+        #    terminate the pre block in real clients.  U+200C was not enough on
+        #    mobile clients: Telegram appears to ignore it while scanning for
+        #    fences.  Before escaping the body, replace each literal ``` run
+        #    with two real backticks plus U+02CB MODIFIER LETTER GRAVE ACCENT
+        #    (visually close to a backtick, but not a Markdown fence byte).
+        #    This slightly sacrifices copy-paste exactness for correct
+        #    rendering; without it, later prose is swallowed into code blocks.
         def _protect_fenced(m):
             raw = m.group(0)
-            # Split off opening ``` (with optional language) and closing ```
-            open_end = raw.index('\n') + 1 if '\n' in raw[3:] else 3
-            opening = raw[:open_end]
-            body_and_close = raw[open_end:]
-            body = body_and_close[:-3]
+            lines = raw.splitlines(keepends=True)
+            if len(lines) < 2:
+                return _ph(raw)
+            opening = lines[0]
+            closing = lines[-1]
+            body = ''.join(lines[1:-1])
+            body = body.replace('```', '``ˋ')
             body = body.replace('\\', '\\\\').replace('`', '\\`')
-            return _ph(opening + body + '```')
+            return _ph(opening + body + closing)
 
         text = re.sub(
-            r'(```(?:[^\n]*\n)?[\s\S]*?```)',
+            r'(?m)^ {0,3}```[^\n]*\n[\s\S]*?^ {0,3}```[ \t]*$',
             _protect_fenced,
             text,
         )

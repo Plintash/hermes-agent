@@ -31,6 +31,7 @@ from gateway.config import (
     DEFAULT_STREAMING_BUFFER_THRESHOLD as _DEFAULT_STREAMING_BUFFER_THRESHOLD,
     DEFAULT_STREAMING_CURSOR as _DEFAULT_STREAMING_CURSOR,
 )
+from gateway.markdown_chunker import contains_fenced_code
 
 logger = logging.getLogger("gateway.stream_consumer")
 
@@ -549,11 +550,26 @@ class GatewayStreamConsumer:
                             self._fallback_prefix = ""
                             continue
 
-                    # Existing message mid-stream: preserve legacy behavior.
-                    # Keeping an editable tail across synthetic fence
-                    # close/reopen boundaries requires additional state; using
-                    # final-style chunks here can make later deltas overwrite or
-                    # append outside the continuation message.
+                    # Existing message mid-stream: preserve legacy behavior for
+                    # plain text, but DO NOT emit an oversized half-fenced
+                    # Markdown message.  For fenced-code content we buffer the
+                    # over-limit tail until got_done/got_segment_break, then the
+                    # final-boundary path above uses the Markdown-aware splitter
+                    # to send independently valid chunks.  This avoids the real
+                    # Telegram failure where prose after a split got swallowed
+                    # into a drifting code fence.
+                    if (
+                        _len_fn(self._accumulated) > _safe_limit
+                        and self._message_id is not None
+                        and self._edit_supported
+                        and not got_done
+                        and not got_segment_break
+                        and contains_fenced_code(self._accumulated)
+                    ):
+                        self._last_edit_time = time.monotonic()
+                        await asyncio.sleep(0.05)
+                        continue
+
                     while (
                         _len_fn(self._accumulated) > _safe_limit
                         and self._message_id is not None

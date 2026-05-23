@@ -523,17 +523,22 @@ class TestTruncateMessage:
         adapter = self._adapter()
         msg = "word " * 200
         chunks = adapter.truncate_message(msg, max_length=200)
-        assert "(1/" in chunks[0]
-        assert f"({len(chunks)}/{len(chunks)})" in chunks[-1]
+        assert chunks[0].startswith(f"[1/{len(chunks)}]\n\n")
+        assert chunks[-1].startswith(f"[{len(chunks)}/{len(chunks)}]\n\n")
 
     def test_code_block_first_chunk_closed(self):
         adapter = self._adapter()
         msg = "Before\n```python\n" + "x = 1\n" * 100 + "```\nAfter"
         chunks = adapter.truncate_message(msg, max_length=300)
         assert len(chunks) > 1
-        # First chunk must have a closing fence appended (code block was split)
-        first_fences = chunks[0].count("```")
-        assert first_fences == 2, "First chunk should have opening + closing fence"
+        # Every emitted chunk must be valid on its own. The block-aware
+        # splitter may move leading prose into its own chunk instead of forcing
+        # the code block to start in chunk 1.
+        for i, chunk in enumerate(chunks):
+            fence_count = chunk.count("```")
+            assert fence_count % 2 == 0, (
+                f"Chunk {i} has unbalanced fences ({fence_count})"
+            )
 
     def test_code_block_language_tag_carried(self):
         adapter = self._adapter()
@@ -567,6 +572,52 @@ class TestTruncateMessage:
             assert len(chunk) <= max_len + 20, (
                 f"Chunk {i} too long: {len(chunk)} > {max_len}"
             )
+
+    def test_small_code_block_moves_whole_when_it_would_cross_boundary(self):
+        adapter = self._adapter()
+        prefix = "Intro " + ("word " * 18) + "\n"
+        code = "```js\nconst answer = 42;\n```\n"
+        msg = prefix + code + "After"
+
+        chunks = adapter.truncate_message(msg, max_length=130)
+
+        assert len(chunks) >= 2
+        assert "```js" not in chunks[0]
+        code_chunk = next(chunk for chunk in chunks if "```js" in chunk)
+        assert "const answer = 42;" in code_chunk
+        assert "```js\nconst answer = 42;\n```" in code_chunk
+
+    def test_chunk_markers_are_never_on_fence_lines(self):
+        adapter = self._adapter()
+        msg = "Before\n```python\n" + "x = 1\n" * 100 + "```\nAfter"
+
+        chunks = adapter.truncate_message(msg, max_length=220)
+
+        assert len(chunks) > 1
+        for chunk in chunks:
+            for line in chunk.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("```"):
+                    assert "(" not in stripped and "[" not in stripped, line
+
+    def test_prose_after_split_code_block_is_not_swallowed(self):
+        adapter = self._adapter()
+        msg = "Before\n```text\n" + "line\n" * 120 + "```\nNormal prose after."
+
+        chunks = adapter.truncate_message(msg, max_length=220)
+
+        assert chunks[-1].rstrip().endswith("Normal prose after.")
+        assert chunks[-1].count("```") % 2 == 0
+
+    def test_language_tag_never_becomes_loose_text(self):
+        adapter = self._adapter()
+        msg = "Before\n```js\n" + "console.log('x')\n" * 100 + "```\nAfter"
+
+        chunks = adapter.truncate_message(msg, max_length=220)
+
+        for chunk in chunks:
+            lines = [line.strip() for line in chunk.splitlines()]
+            assert "js" not in lines
 
 
 # ---------------------------------------------------------------------------

@@ -170,6 +170,30 @@ class TestFormatMessageCodeBlocks:
         result = adapter.format_message(text)
         assert r"echo \`hostname\`" in result
 
+    def test_fenced_code_closer_must_be_standalone_line(self, adapter):
+        """A fence-like content line with marker text must not close the block."""
+        text = (
+            "```text\n"
+            "``` (1/3)\n"
+            "still inside outer block\n"
+            "```\n"
+            "After block"
+        )
+        result = adapter.format_message(text)
+
+        assert "```text\n\\`\\`ˋ (1/3)\nstill inside outer block\n```" in result
+        assert "\\`\\`\\` (1/3)" not in result
+        assert "\u200c" not in result
+        assert "After block" in result
+
+    def test_plain_triple_backticks_inside_sentence_are_escaped(self, adapter):
+        """Bare prose backticks must not open a drifting Telegram code block."""
+        text = "If you see ``` in prose, it should stay prose."
+        result = adapter.format_message(text)
+
+        assert "\\`\\`\\`" in result
+        assert "```" not in result
+
     def test_inline_code_no_double_escape(self, adapter):
         r"""Already-escaped backslashes should not be quadruple-escaped."""
         text = r"Use `\\server\share`"
@@ -728,8 +752,8 @@ async def test_send_escapes_chunk_indicator_for_markdownv2(adapter):
 
     assert result.success is True
     assert len(sent_texts) > 1
-    assert re.search(r" \\\([0-9]+/[0-9]+\\\)$", sent_texts[0])
-    assert re.search(r" \\\([0-9]+/[0-9]+\\\)$", sent_texts[-1])
+    assert sent_texts[0].startswith("\\[1/")
+    assert re.match(r"\\\[[0-9]+/[0-9]+\\\]\n\n", sent_texts[-1])
 
 
 # =========================================================================
@@ -946,3 +970,27 @@ class TestTelegramGuestMentionGating:
         message.caption_entities = [_guest_mention_entity(text)]
 
         assert adapter._should_process_message(message) is True
+
+
+class TestTelegramChunkMarkerFormatting:
+    @pytest.mark.asyncio
+    async def test_send_escapes_markdown_chunker_prefix_markers(self, adapter):
+        adapter._bot = MagicMock()
+        adapter.MAX_MESSAGE_LENGTH = 180
+        next_id = iter(range(101, 120))
+        adapter._bot.send_message = AsyncMock(
+            side_effect=lambda **_: SimpleNamespace(message_id=next(next_id))
+        )
+
+        content = "Before\n```python\n" + "print('hello')\n" * 40 + "```\nAfter"
+
+        result = await adapter.send("12345", content)
+
+        assert result.success is True
+        calls = adapter._bot.send_message.call_args_list
+        assert len(calls) > 1
+        first_text = calls[0].kwargs["text"]
+        assert first_text.startswith("\\[1/")
+        assert not first_text.startswith("[1/")
+        assert "MARKDOWN" in str(calls[0].kwargs["parse_mode"]).upper()
+        assert all("MARKDOWN" in str(call.kwargs["parse_mode"]).upper() for call in calls)

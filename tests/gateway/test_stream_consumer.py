@@ -365,12 +365,23 @@ class TestStreamRunMediaStripping:
 class TestMarkdownSafeOverflowSplitting:
     """Streaming overflow must preserve Markdown fence boundaries across chunks."""
 
+    @staticmethod
+    def _assert_markdown_chunks_are_safe(chunks):
+        assert chunks
+        for chunk in chunks:
+            assert chunk.count("```") % 2 == 0, chunk
+            for line in chunk.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("```"):
+                    assert "(" not in stripped and "[" not in stripped, line
+                assert stripped != "js"
+
     @pytest.mark.asyncio
-    async def test_existing_message_overflow_closes_and_reopens_code_fence(self):
+    async def test_existing_message_overflow_uses_markdown_safe_final_chunks(self):
         from gateway.platforms.base import BasePlatformAdapter
 
         adapter = MagicMock()
-        send_ids = iter(["msg_1", "msg_2", "msg_3"])
+        send_ids = iter(f"msg_{i}" for i in range(1, 10))
         adapter.send = AsyncMock(
             side_effect=lambda **kw: SimpleNamespace(
                 success=True, message_id=next(send_ids)
@@ -395,33 +406,25 @@ class TestMarkdownSafeOverflowSplitting:
         consumer.finish()
         await task
 
-        edited_chunks = [
-            call.kwargs["content"] for call in adapter.edit_message.call_args_list
+        finalize_edits = [
+            call.kwargs["content"]
+            for call in adapter.edit_message.call_args_list
+            if call.kwargs.get("finalize") is True
         ]
         sent_chunks = [call.kwargs["content"] for call in adapter.send.call_args_list]
+        final_chunks = finalize_edits[-1:] + sent_chunks[1:]
 
-        overflow_edit = next(chunk for chunk in edited_chunks if "const value" in chunk)
-        overflow_edit_call = next(
-            call
-            for call in adapter.edit_message.call_args_list
-            if call.kwargs["content"] == overflow_edit
-        )
-        continuation = sent_chunks[1]
-        final_chunk = sent_chunks[2]
-
-        assert overflow_edit_call.kwargs["finalize"] is True
-        assert overflow_edit.rstrip().endswith("``` (1/3)")
-        assert continuation.startswith("```js\n")
-        assert continuation.rstrip().endswith("``` (2/3)")
-        assert final_chunk.startswith("```js\n")
-        assert final_chunk.rstrip().endswith("```\nDone (3/3)")
+        assert any("const value" in chunk for chunk in final_chunks)
+        assert any(chunk.startswith("[1/") for chunk in final_chunks)
+        assert final_chunks[-1].rstrip().endswith("Done")
+        self._assert_markdown_chunks_are_safe(final_chunks)
 
     @pytest.mark.asyncio
-    async def test_mid_stream_overflow_keeps_editable_tail_before_later_delta(self):
+    async def test_mid_stream_code_fence_overflow_buffers_until_safe_final_split(self):
         from gateway.platforms.base import BasePlatformAdapter
 
         adapter = MagicMock()
-        send_ids = iter(["msg_1", "msg_2", "msg_3"])
+        send_ids = iter(f"msg_{i}" for i in range(1, 10))
         adapter.send = AsyncMock(
             side_effect=lambda **kw: SimpleNamespace(
                 success=True, message_id=next(send_ids)
@@ -449,19 +452,16 @@ class TestMarkdownSafeOverflowSplitting:
         await task
 
         sent_chunks = [call.kwargs["content"] for call in adapter.send.call_args_list]
-        msg_2_edits = [
+        finalize_edits = [
             call.kwargs["content"]
             for call in adapter.edit_message.call_args_list
-            if call.kwargs["message_id"] == "msg_2"
+            if call.kwargs.get("finalize") is True
         ]
+        final_chunks = finalize_edits[-1:] + sent_chunks[1:]
 
-        assert len(sent_chunks) == 2
-        assert sent_chunks[1].startswith("x")
-        assert msg_2_edits, "later delta should edit the continuation message"
-        final_continuation = msg_2_edits[-1]
-        assert "x" * 20 in final_continuation
-        assert "TAIL" in final_continuation
-        assert final_continuation != "';\n```\nTAIL"
+        assert any("const value" in chunk for chunk in final_chunks)
+        assert final_chunks[-1].rstrip().endswith("TAIL")
+        self._assert_markdown_chunks_are_safe(final_chunks)
 
 # ── Segment break (tool boundary) tests ──────────────────────────────────
 
