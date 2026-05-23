@@ -361,6 +361,108 @@ class TestStreamRunMediaStripping:
         assert consumer.already_sent
 
 
+
+class TestMarkdownSafeOverflowSplitting:
+    """Streaming overflow must preserve Markdown fence boundaries across chunks."""
+
+    @pytest.mark.asyncio
+    async def test_existing_message_overflow_closes_and_reopens_code_fence(self):
+        from gateway.platforms.base import BasePlatformAdapter
+
+        adapter = MagicMock()
+        send_ids = iter(["msg_1", "msg_2", "msg_3"])
+        adapter.send = AsyncMock(
+            side_effect=lambda **kw: SimpleNamespace(
+                success=True, message_id=next(send_ids)
+            )
+        )
+        adapter.edit_message = AsyncMock(return_value=SimpleNamespace(success=True))
+        adapter.truncate_message = BasePlatformAdapter.truncate_message
+        adapter.REQUIRES_EDIT_FINALIZE = True
+        adapter.MAX_MESSAGE_LENGTH = 600
+
+        config = StreamConsumerConfig(
+            edit_interval=0.01,
+            buffer_threshold=5,
+            cursor="",
+        )
+        consumer = GatewayStreamConsumer(adapter, "chat_123", config)
+
+        task = asyncio.create_task(consumer.run())
+        consumer.on_delta("Intro\n```js\n")
+        await asyncio.sleep(0.08)
+        consumer.on_delta("const value = '" + ("x" * 650) + "';\n```\nDone")
+        consumer.finish()
+        await task
+
+        edited_chunks = [
+            call.kwargs["content"] for call in adapter.edit_message.call_args_list
+        ]
+        sent_chunks = [call.kwargs["content"] for call in adapter.send.call_args_list]
+
+        overflow_edit = next(chunk for chunk in edited_chunks if "const value" in chunk)
+        overflow_edit_call = next(
+            call
+            for call in adapter.edit_message.call_args_list
+            if call.kwargs["content"] == overflow_edit
+        )
+        continuation = sent_chunks[1]
+        final_chunk = sent_chunks[2]
+
+        assert overflow_edit_call.kwargs["finalize"] is True
+        assert overflow_edit.rstrip().endswith("``` (1/3)")
+        assert continuation.startswith("```js\n")
+        assert continuation.rstrip().endswith("``` (2/3)")
+        assert final_chunk.startswith("```js\n")
+        assert final_chunk.rstrip().endswith("```\nDone (3/3)")
+
+    @pytest.mark.asyncio
+    async def test_mid_stream_overflow_keeps_editable_tail_before_later_delta(self):
+        from gateway.platforms.base import BasePlatformAdapter
+
+        adapter = MagicMock()
+        send_ids = iter(["msg_1", "msg_2", "msg_3"])
+        adapter.send = AsyncMock(
+            side_effect=lambda **kw: SimpleNamespace(
+                success=True, message_id=next(send_ids)
+            )
+        )
+        adapter.edit_message = AsyncMock(return_value=SimpleNamespace(success=True))
+        adapter.truncate_message = BasePlatformAdapter.truncate_message
+        adapter.REQUIRES_EDIT_FINALIZE = True
+        adapter.MAX_MESSAGE_LENGTH = 600
+
+        config = StreamConsumerConfig(
+            edit_interval=0.01,
+            buffer_threshold=5,
+            cursor="",
+        )
+        consumer = GatewayStreamConsumer(adapter, "chat_123", config)
+
+        task = asyncio.create_task(consumer.run())
+        consumer.on_delta("Intro\n```js\n")
+        await asyncio.sleep(0.08)
+        consumer.on_delta("const value = '" + ("x" * 650))
+        await asyncio.sleep(0.12)
+        consumer.on_delta("';\n```\nTAIL")
+        consumer.finish()
+        await task
+
+        sent_chunks = [call.kwargs["content"] for call in adapter.send.call_args_list]
+        msg_2_edits = [
+            call.kwargs["content"]
+            for call in adapter.edit_message.call_args_list
+            if call.kwargs["message_id"] == "msg_2"
+        ]
+
+        assert len(sent_chunks) == 2
+        assert sent_chunks[1].startswith("x")
+        assert msg_2_edits, "later delta should edit the continuation message"
+        final_continuation = msg_2_edits[-1]
+        assert "x" * 20 in final_continuation
+        assert "TAIL" in final_continuation
+        assert final_continuation != "';\n```\nTAIL"
+
 # ── Segment break (tool boundary) tests ──────────────────────────────────
 
 
