@@ -504,8 +504,56 @@ class GatewayStreamConsumer:
                             self._fallback_prefix = ""
                         continue
 
-                    # Existing message: edit it with the first chunk, then
-                    # start a new message for the overflow remainder.
+                    # Existing message at a final/segment boundary: edit it
+                    # with the first chunk, then send new messages for the
+                    # overflow remainder. Use the same Markdown-aware splitter
+                    # as the non-streaming path so fences are closed/reopened
+                    # across final chunk boundaries instead of leaving Telegram
+                    # to render broken code blocks.
+                    if (
+                        _len_fn(self._accumulated) > _safe_limit
+                        and self._message_id is not None
+                        and self._edit_supported
+                        and (got_done or got_segment_break)
+                    ):
+                        chunks = self.adapter.truncate_message(
+                            self._accumulated, _safe_limit, len_fn=_len_fn,
+                        )
+                        ok = await self._send_or_edit(chunks[0], finalize=True)
+                        if self._fallback_final_send or not ok:
+                            # Edit failed (or backed off due to flood control)
+                            # while attempting to split an oversized message.
+                            # Keep the full accumulated text intact so the
+                            # fallback final-send path can deliver the remaining
+                            # continuation without dropping content.
+                            pass
+                        else:
+                            reply_to = self._message_id
+                            delivered_chunks = 1
+                            for chunk in chunks[1:]:
+                                new_id = await self._send_new_chunk(chunk, reply_to)
+                                if new_id is not None and new_id != reply_to:
+                                    delivered_chunks += 1
+                                    reply_to = new_id
+
+                            self._accumulated = ""
+                            self._last_sent_text = chunks[-1]
+                            self._last_edit_time = time.monotonic()
+                            if got_done:
+                                self._final_response_sent = delivered_chunks == len(chunks)
+                                if self._final_response_sent:
+                                    self._final_content_delivered = True
+                                return
+                            self._message_id = None
+                            self._fallback_final_send = False
+                            self._fallback_prefix = ""
+                            continue
+
+                    # Existing message mid-stream: preserve legacy behavior.
+                    # Keeping an editable tail across synthetic fence
+                    # close/reopen boundaries requires additional state; using
+                    # final-style chunks here can make later deltas overwrite or
+                    # append outside the continuation message.
                     while (
                         _len_fn(self._accumulated) > _safe_limit
                         and self._message_id is not None
